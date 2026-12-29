@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   BarChart3,
@@ -39,6 +39,12 @@ import { SettingsView } from './components/views/SettingsView';
 import { CustomerFormModal } from './components/modals/CustomerFormModal';
 import { TransactionModal } from './components/modals/TransactionModal';
 import { SendMessageModal } from './components/modals/SendMessageModal';
+import {
+  configureNativeStatusBar,
+  exitNativeApp,
+  hideNativeSplashScreen,
+  registerAndroidBackButton,
+} from './lib/capacitor';
 
 function NootBookShell() {
   const {
@@ -70,6 +76,70 @@ function NootBookShell() {
   const [msgType, setMsgType] = useState<MessageLog['messageType']>('DUE_REMINDER');
   const [msgLastAmount, setMsgLastAmount] = useState<number | undefined>(undefined);
   const [msgReceipt, setMsgReceipt] = useState<string | undefined>(undefined);
+
+  // Keep latest navigation/modal state in a ref for the Android hardware back button listener
+  const backStateRef = useRef({
+    owner,
+    isLoggedOut,
+    isLocked,
+    route,
+    customerModalOpen,
+    txModalOpen,
+    msgModalOpen,
+  });
+  backStateRef.current = {
+    owner,
+    isLoggedOut,
+    isLocked,
+    route,
+    customerModalOpen,
+    txModalOpen,
+    msgModalOpen,
+  };
+
+  // Configure Android status bar on mount
+  useEffect(() => {
+    void configureNativeStatusBar();
+  }, []);
+
+  // Hide native splash screen once local data is loaded and UI is ready
+  useEffect(() => {
+    if (ready) {
+      void hideNativeSplashScreen();
+    }
+  }, [ready]);
+
+  // Handle Android hardware / gesture back button safely
+  useEffect(() => {
+    return registerAndroidBackButton(() => {
+      const s = backStateRef.current;
+      if (s.customerModalOpen) {
+        setCustomerModalOpen(false);
+        return;
+      }
+      if (s.txModalOpen) {
+        setTxModalOpen(false);
+        return;
+      }
+      if (s.msgModalOpen) {
+        setMsgModalOpen(false);
+        return;
+      }
+      if (!s.owner || s.isLoggedOut || s.isLocked) {
+        void exitNativeApp();
+        return;
+      }
+      if (s.route === 'customer_detail') {
+        setRoute('customers');
+        return;
+      }
+      if (s.route !== 'dashboard') {
+        setRoute('dashboard');
+        return;
+      }
+      void exitNativeApp();
+    });
+  }, []);
 
   if (!ready) {
     return (
