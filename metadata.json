@@ -1,0 +1,6 @@
+{
+  "name": "NOOT BOOK",
+  "description": "NOOT BOOK — Customer service, individual customer ledger, and payment management application with offline-first storage, reports, and multilingual support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
