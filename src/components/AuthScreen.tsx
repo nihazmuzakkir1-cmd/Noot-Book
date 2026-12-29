@@ -4,6 +4,7 @@ import {
   ArrowRight,
   Check,
   Copy,
+  ExternalLink,
   Eye,
   EyeOff,
   KeyRound,
@@ -71,6 +72,8 @@ export function AuthScreen() {
   const {
     hasAnyAccount,
     legacyOwner,
+    authSetupNeeded,
+    firebaseConsoleAuthUrl,
     language,
     setLanguage,
     createAccount,
@@ -158,6 +161,11 @@ export function AuthScreen() {
 
     if (!res.ok || !res.data) {
       setError(res.error || 'Could not create account.');
+      return;
+    }
+
+    if (res.data.cloudCreated || !res.data.recoveryKey) {
+      // Cloud account signed in immediately; no offline recovery key screen needed
       return;
     }
 
@@ -394,6 +402,27 @@ export function AuthScreen() {
             </div>
 
             <div className="p-6">
+              {authSetupNeeded && (
+                <div className="mb-4 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 p-3.5 text-xs text-amber-900 dark:text-amber-200 space-y-2">
+                  <p className="font-semibold flex items-center gap-1.5">
+                    <ShieldAlert className="h-4 w-4 shrink-0" />
+                    <span>One-time setup required for Cross-Device Login</span>
+                  </p>
+                  <p className="leading-relaxed">
+                    Open Firebase Console, go to <strong>Authentication → Sign-in method → Email/Password</strong>, toggle it <strong>Enable</strong>, and save. Then try logging in or creating your account again.
+                  </p>
+                  <a
+                    href={firebaseConsoleAuthUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#0B2B7E] text-white text-xs font-semibold hover:bg-[#1139A3]"
+                  >
+                    <span>Enable in Firebase Console</span>
+                    <ExternalLink className="h-3.5 w-3.5 text-[#F5B82E]" />
+                  </a>
+                </div>
+              )}
+
               {mode === 'login' && !legacyOwner && (
                 <form onSubmit={handleLoginSubmit} className="space-y-4">
                   <div>
@@ -597,7 +626,7 @@ export function AuthScreen() {
                   <div className="flex items-start gap-2 rounded-lg bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900 px-3 py-2 text-[11px] text-[#0B2B7E] dark:text-blue-200">
                     <KeyRound className="h-3.5 w-3.5 shrink-0 mt-0.5" />
                     <span>
-                      Enter your username and saved Recovery Key to set a new password. Phone numbers alone cannot reset accounts.
+                      For cross-device cloud accounts, update your password inside <strong>Settings → Change Password</strong> while signed in. Phone numbers alone cannot reset accounts. Pre-cloud local accounts can still reset using a saved Recovery Key below.
                     </span>
                   </div>
 
@@ -684,11 +713,11 @@ export function AuthScreen() {
                 </form>
               )}
 
-              {/* Honest offline storage notice */}
+              {/* Honest cloud cross-device sync notice */}
               <div className="mt-5 pt-4 border-t border-slate-100 dark:border-slate-800 flex items-start gap-2 text-[11px] text-slate-500 dark:text-slate-400">
                 <ShieldCheck className="h-4 w-4 text-emerald-600 shrink-0 mt-0.5" />
                 <span>
-                  No OTP required. Accounts and records stay isolated and saved locally on this device with encrypted password hashing. Cloud sync is not configured on this build; use JSON Backup &amp; Restore to move data to a new device.
+                  No OTP required. Sign in to the same account from any mobile phone using your Username or Mobile Number and Password. Every user&apos;s Customers, Payments, Dues, Service Notes, and Reports stay strictly isolated and saved safely.
                 </span>
               </div>
             </div>

@@ -1,0 +1,207 @@
+{
+  "entities": {
+    "LoginIndex": {
+      "title": "Login Index",
+      "description": "Maps a SHA-256 hash of a normalized username or mobile number to an opaque Firebase Auth email key without storing PII.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authKey": { "type": "string", "minLength": 5, "maxLength": 120, "pattern": "^u_[a-zA-Z0-9_\\-]+@auth\\.nootbook\\.app$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "authKey", "createdAt"]
+    },
+    "OwnerProfile": {
+      "title": "Owner Profile",
+      "description": "Private shop profile and preferences owned by a single authenticated user.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "businessSubtitle": { "type": "string", "maxLength": 160 },
+        "shopName": { "type": "string", "maxLength": 120 },
+        "shopAddress": { "type": "string", "maxLength": 400 },
+        "username": { "type": "string", "minLength": 3, "maxLength": 64, "pattern": "^[a-z0-9._\\-]+$" },
+        "phone": { "type": "string", "maxLength": 20 },
+        "email": { "type": "string", "maxLength": 160 },
+        "smsSenderId": { "type": "string", "maxLength": 16 },
+        "currencySymbol": { "type": "string", "minLength": 1, "maxLength": 8 },
+        "language": { "type": "string", "enum": ["en", "as", "hi"] },
+        "theme": { "type": "string", "enum": ["light", "dark"] },
+        "pinEnabled": { "type": "boolean" },
+        "pinHash": { "type": "string", "maxLength": 128 },
+        "pinSalt": { "type": "string", "maxLength": 128 },
+        "biometricEnabled": { "type": "boolean" },
+        "notificationsEnabled": { "type": "boolean" },
+        "version": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "displayName", "businessSubtitle", "username", "phone", "currencySymbol", "language", "theme", "pinEnabled", "pinHash", "pinSalt", "biometricEnabled", "notificationsEnabled", "version", "createdAt", "updatedAt"]
+    },
+    "Customer": {
+      "title": "Customer",
+      "description": "Individual customer record strictly isolated under its owner.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "phone": { "type": "string", "minLength": 7, "maxLength": 25 },
+        "address": { "type": "string", "maxLength": 400 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "openingBalance": { "type": "number" },
+        "isArchived": { "type": "boolean" },
+        "archivedAt": { "type": "string" },
+        "version": { "type": "number" },
+        "syncState": { "type": "string", "enum": ["LOCAL_SAVED", "PENDING_SYNC", "SYNCED"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "name", "phone", "address", "notes", "openingBalance", "isArchived", "version", "syncState", "createdAt", "updatedAt"]
+    },
+    "LedgerTransaction": {
+      "title": "Ledger Transaction",
+      "description": "Customer cash, credit, or payment ledger entry isolated under its owner.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["CASH_ENTRY", "CREDIT_ENTRY", "PAYMENT", "CHARGE", "ADVANCE_PAYMENT", "ADJUSTMENT_ADD", "ADJUSTMENT_SUB", "REVERSAL"] },
+        "amount": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["CASH", "UPI", "BANK", "NONE"] },
+        "referenceNumber": { "type": "string", "maxLength": 120 },
+        "receiptNumber": { "type": "string", "minLength": 4, "maxLength": 64 },
+        "date": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "time": { "type": "string", "minLength": 4, "maxLength": 8 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "isReversed": { "type": "boolean" },
+        "reversedById": { "type": "string" },
+        "reversalOfId": { "type": "string" },
+        "reversalReason": { "type": "string", "maxLength": 500 },
+        "version": { "type": "number" },
+        "syncState": { "type": "string", "enum": ["LOCAL_SAVED", "PENDING_SYNC", "SYNCED"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "customerId", "type", "amount", "paymentMethod", "referenceNumber", "receiptNumber", "date", "time", "notes", "idempotencyKey", "isReversed", "reversalReason", "version", "syncState", "createdAt", "updatedAt"]
+    },
+    "ServiceRecord": {
+      "title": "Service Record",
+      "description": "Customer complaint, service note, or follow-up record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["COMPLAINT", "SERVICE_NOTE", "FOLLOW_UP"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 1500 },
+        "priority": { "type": "string", "enum": ["LOW", "NORMAL", "HIGH"] },
+        "status": { "type": "string", "enum": ["OPEN", "IN_PROGRESS", "RESOLVED"] },
+        "resolutionNotes": { "type": "string", "maxLength": 1000 },
+        "resolvedAt": { "type": "string" },
+        "version": { "type": "number" },
+        "syncState": { "type": "string", "enum": ["LOCAL_SAVED", "PENDING_SYNC", "SYNCED"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "customerId", "type", "title", "description", "priority", "status", "resolutionNotes", "version", "syncState", "createdAt", "updatedAt"]
+    },
+    "Reminder": {
+      "title": "Reminder",
+      "description": "Customer follow-up or due payment reminder.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "dueDate": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "dueTime": { "type": "string", "minLength": 4, "maxLength": 8 },
+        "status": { "type": "string", "enum": ["PENDING", "COMPLETED", "DISMISSED"] },
+        "version": { "type": "number" },
+        "syncState": { "type": "string", "enum": ["LOCAL_SAVED", "PENDING_SYNC", "SYNCED"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "customerId", "title", "notes", "dueDate", "dueTime", "status", "version", "syncState", "createdAt", "updatedAt"]
+    },
+    "MessageLog": {
+      "title": "Message Log",
+      "description": "Manual WhatsApp/SMS composer log for an owner.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channel": { "type": "string", "enum": ["WHATSAPP", "SMS", "SHARE"] },
+        "recipientPhone": { "type": "string", "maxLength": 25 },
+        "messageType": { "type": "string", "enum": ["STATEMENT", "DUE_REMINDER", "PAYMENT_RECEIPT", "CUSTOM"] },
+        "messageBody": { "type": "string", "maxLength": 3000 },
+        "language": { "type": "string", "enum": ["en", "as", "hi"] },
+        "sentAt": { "type": "string", "maxLength": 64 },
+        "version": { "type": "number" },
+        "syncState": { "type": "string", "enum": ["LOCAL_SAVED", "PENDING_SYNC", "SYNCED"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "customerId", "channel", "recipientPhone", "messageType", "messageBody", "language", "sentAt", "version", "syncState", "createdAt"]
+    },
+    "AuditLog": {
+      "title": "Audit Log",
+      "description": "Immutable per-owner audit trail record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "action": { "type": "string", "maxLength": 64 },
+        "entityType": { "type": "string", "enum": ["OWNER", "CUSTOMER", "TRANSACTION", "SERVICE_RECORD", "REMINDER", "MESSAGE", "BACKUP", "SETTINGS"] },
+        "entityId": { "type": "string", "maxLength": 128 },
+        "summary": { "type": "string", "maxLength": 500 },
+        "reason": { "type": "string", "maxLength": 500 },
+        "beforeSnapshot": { "type": "string", "maxLength": 4000 },
+        "afterSnapshot": { "type": "string", "maxLength": 4000 },
+        "timestamp": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "action", "entityType", "entityId", "summary", "reason", "timestamp", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/login_index/{hashId}": {
+      "schema": { "$ref": "#/entities/LoginIndex" },
+      "description": "Exact SHA-256 hash lookup for username or mobile number sign-in (no listing, no PII)."
+    },
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/OwnerProfile" },
+      "description": "Owner shop profile and settings strictly scoped to authenticated uid."
+    },
+    "/users/{uid}/customers/{customerId}": {
+      "schema": { "$ref": "#/entities/Customer" },
+      "description": "Customers owned strictly by uid."
+    },
+    "/users/{uid}/transactions/{txId}": {
+      "schema": { "$ref": "#/entities/LedgerTransaction" },
+      "description": "Ledger cash, credit, and payment transactions owned strictly by uid."
+    },
+    "/users/{uid}/service_records/{recordId}": {
+      "schema": { "$ref": "#/entities/ServiceRecord" },
+      "description": "Service notes and complaints owned strictly by uid."
+    },
+    "/users/{uid}/reminders/{reminderId}": {
+      "schema": { "$ref": "#/entities/Reminder" },
+      "description": "Follow-up reminders owned strictly by uid."
+    },
+    "/users/{uid}/message_logs/{logId}": {
+      "schema": { "$ref": "#/entities/MessageLog" },
+      "description": "WhatsApp/SMS message logs owned strictly by uid."
+    },
+    "/users/{uid}/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable audit logs owned strictly by uid."
+    }
+  }
+}

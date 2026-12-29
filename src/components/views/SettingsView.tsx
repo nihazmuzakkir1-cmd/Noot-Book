@@ -1,10 +1,12 @@
 import React, { useRef, useState } from 'react';
 import {
+  Cloud,
   Database,
   Download,
   FileSpreadsheet,
   Globe,
   Info,
+  KeyRound,
   Lock,
   LogOut,
   Moon,
@@ -32,7 +34,12 @@ export function SettingsView({ onLogout }: SettingsViewProps) {
     t,
     customers,
     transactions,
+    isCloudUser,
+    cloudConnected,
+    unmigratedLocalCount,
     updateOwnerSettings,
+    changePassword,
+    migrateLocalRecordsToCloud,
     setPinLock,
     lockApp,
     logout,
@@ -59,6 +66,14 @@ export function SettingsView({ onLogout }: SettingsViewProps) {
   const [restoreMode, setRestoreMode] = useState<'merge' | 'replace'>('merge');
 
   const [logoutModalOpen, setLogoutModalOpen] = useState(false);
+
+  const [pwModalOpen, setPwModalOpen] = useState(false);
+  const [currentPw, setCurrentPw] = useState('');
+  const [newPw, setNewPw] = useState('');
+  const [confirmPw, setConfirmPw] = useState('');
+  const [pwError, setPwError] = useState('');
+  const [pwSaving, setPwSaving] = useState(false);
+  const [migrating, setMigrating] = useState(false);
 
   const currentShopName = owner?.shopName || owner?.businessSubtitle || 'NOOT BOOK';
 
@@ -138,6 +153,39 @@ export function SettingsView({ onLogout }: SettingsViewProps) {
     setLogoutModalOpen(false);
     logout();
     onLogout?.();
+  };
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPwError('');
+    if (newPw.length < 6) {
+      setPwError('New password must be at least 6 characters.');
+      return;
+    }
+    if (newPw !== confirmPw) {
+      setPwError('New passwords do not match.');
+      return;
+    }
+    setPwSaving(true);
+    const res = await changePassword(currentPw, newPw);
+    setPwSaving(false);
+    if (!res.ok) {
+      setPwError(res.error || 'Could not update password.');
+      return;
+    }
+    setCurrentPw('');
+    setNewPw('');
+    setConfirmPw('');
+    setPwModalOpen(false);
+  };
+
+  const handleMigrateLocal = async () => {
+    setMigrating(true);
+    const res = await migrateLocalRecordsToCloud();
+    setMigrating(false);
+    if (!res.ok) {
+      showToast(res.error || 'Could not sync local records.', 'error');
+    }
   };
 
   return (
@@ -303,6 +351,36 @@ export function SettingsView({ onLogout }: SettingsViewProps) {
             </button>
           </div>
         </div>
+
+        {/* Change Account Password (cloud accounts) */}
+        {isCloudUser && (
+          <div className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="h-10 w-10 rounded-xl bg-blue-50 dark:bg-blue-950/60 flex items-center justify-center text-[#0B2B7E] dark:text-[#F5B82E]">
+                <KeyRound className="h-5 w-5" />
+              </div>
+              <div>
+                <p className="text-sm font-semibold text-slate-900 dark:text-white">Account Password</p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Update the password used on all your devices
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setCurrentPw('');
+                setNewPw('');
+                setConfirmPw('');
+                setPwError('');
+                setPwModalOpen(true);
+              }}
+              className="h-9 px-3.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold cursor-pointer shrink-0"
+            >
+              Change Password
+            </button>
+          </div>
+        )}
       </section>
 
       {/* Backup & Restore */}
@@ -360,11 +438,31 @@ export function SettingsView({ onLogout }: SettingsViewProps) {
             />
           </div>
         </div>
-        <div className="px-4 sm:px-5 py-2.5 bg-slate-50/80 dark:bg-slate-950/50 border-t border-slate-100 dark:border-slate-800 flex items-start gap-2 text-[11px] text-slate-500 dark:text-slate-400">
-          <Info className="h-3.5 w-3.5 shrink-0 mt-0.5 text-[#0B2B7E] dark:text-[#F5B82E]" />
-          <span>
-            Offline local backup is active for your isolated account. Cloud authentication and automatic cloud sync are not configured on this build — download a JSON Backup to transfer your records to a new device.
-          </span>
+        <div className="px-4 sm:px-5 py-2.5 bg-slate-50/80 dark:bg-slate-950/50 border-t border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+          <div className="flex items-start gap-2">
+            {isCloudUser ? (
+              <Cloud className={`h-3.5 w-3.5 shrink-0 mt-0.5 ${cloudConnected ? 'text-emerald-600' : 'text-amber-600'}`} />
+            ) : (
+              <Info className="h-3.5 w-3.5 shrink-0 mt-0.5 text-[#0B2B7E] dark:text-[#F5B82E]" />
+            )}
+            <span>
+              {isCloudUser
+                ? cloudConnected
+                  ? 'Cloud Sync active. Your Customers, Payments, Dues, Service Notes, and Reports sync automatically across any mobile phone you log in to.'
+                  : 'Cloud account signed in. Offline cache is active — changes will sync automatically when connected to the internet.'
+                : 'This account is stored locally on this device. Use JSON Backup & Restore to transfer data, or create a cloud account to sync across multiple phones.'}
+            </span>
+          </div>
+          {isCloudUser && unmigratedLocalCount > 0 && (
+            <button
+              type="button"
+              disabled={migrating}
+              onClick={() => void handleMigrateLocal()}
+              className="h-7 px-2.5 rounded-md bg-[#0B2B7E] text-white text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+            >
+              {migrating ? 'Syncing...' : `Sync ${unmigratedLocalCount} local record(s)`}
+            </button>
+          )}
         </div>
       </section>
 
@@ -381,7 +479,7 @@ export function SettingsView({ onLogout }: SettingsViewProps) {
       </section>
 
       <footer className="pt-1 pb-6 text-center text-xs text-slate-500 dark:text-slate-400">
-        NOOT BOOK · Smart · Simple · Secure · Local-first offline storage
+        NOOT BOOK · Smart · Simple · Secure · {isCloudUser ? 'Cloud Sync + Offline Ready' : 'Local Offline Storage'}
       </footer>
 
       {/* Shop Profile Modal */}
@@ -559,6 +657,66 @@ export function SettingsView({ onLogout }: SettingsViewProps) {
             </button>
           </div>
         </div>
+      </Modal>
+      {/* Change Password Modal */}
+      <Modal
+        open={pwModalOpen}
+        onClose={() => setPwModalOpen(false)}
+        title="Change Account Password"
+        subtitle="Your new password works on every mobile phone you log in from."
+        maxWidth="max-w-sm"
+      >
+        <form onSubmit={handleChangePassword} className="space-y-3.5">
+          <div>
+            <label className="block text-xs font-semibold mb-1">Current Password *</label>
+            <input
+              type="password"
+              required
+              value={currentPw}
+              onChange={(e) => setCurrentPw(e.target.value)}
+              className="w-full h-10 px-3 rounded-lg bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1">New Password *</label>
+            <input
+              type="password"
+              required
+              value={newPw}
+              onChange={(e) => setNewPw(e.target.value)}
+              placeholder="Min 6 characters"
+              className="w-full h-10 px-3 rounded-lg bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1">Confirm New Password *</label>
+            <input
+              type="password"
+              required
+              value={confirmPw}
+              onChange={(e) => setConfirmPw(e.target.value)}
+              placeholder="Re-enter new password"
+              className="w-full h-10 px-3 rounded-lg bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm"
+            />
+          </div>
+          {pwError && <p className="text-xs font-medium text-rose-600">{pwError}</p>}
+          <div className="flex justify-end gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => setPwModalOpen(false)}
+              className="h-9 px-4 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold cursor-pointer"
+            >
+              {t.cancel}
+            </button>
+            <button
+              type="submit"
+              disabled={pwSaving}
+              className="h-9 px-4 rounded-lg bg-[#0B2B7E] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+            >
+              {pwSaving ? 'Saving...' : 'Update Password'}
+            </button>
+          </div>
+        </form>
       </Modal>
     </div>
   );

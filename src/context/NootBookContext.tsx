@@ -34,6 +34,7 @@ import {
   normalizeUsername,
   timingSafeEqualHex,
 } from '../lib/security';
+import { onAuthStateChanged } from 'firebase/auth';
 import {
   DatabaseState,
   buildAuditEntry,
@@ -43,6 +44,30 @@ import {
   mergeBackupState,
   persistFullState,
 } from '../lib/storage';
+import {
+  FIREBASE_CONSOLE_AUTH_URL,
+  auth,
+} from '../lib/firebase';
+import {
+  batchUploadScopedRecords,
+  changeCloudPassword,
+  createCloudAuditLog,
+  createCloudCustomer,
+  createCloudMessageLog,
+  createCloudReminder,
+  createCloudServiceRecord,
+  createCloudTransaction,
+  registerCloudAccount,
+  reverseCloudTransaction,
+  signInCloudAccount,
+  signOutCloud,
+  subscribeOwnerCloudData,
+  updateCloudCustomer,
+  updateCloudOwnerProfile,
+  updateCloudReminder,
+  updateCloudServiceRecord,
+  updateCloudTransaction,
+} from '../lib/cloudSync';
 
 export interface ToastNotice {
   id: string;
@@ -53,6 +78,8 @@ export interface ToastNotice {
 interface ActionResult<T = void> {
   ok: boolean;
   error?: string;
+  authSetupNeeded?: boolean;
+  consoleUrl?: string;
   data?: T;
 }
 
@@ -64,6 +91,11 @@ interface NootBookContextValue {
   isLocked: boolean;
   isLoggedOut: boolean;
   isOnline: boolean;
+  isCloudUser: boolean;
+  cloudConnected: boolean;
+  authSetupNeeded: boolean;
+  firebaseConsoleAuthUrl: string;
+  unmigratedLocalCount: number;
   language: LanguageCode;
   theme: ThemeMode;
   t: Translations;
@@ -84,14 +116,14 @@ interface NootBookContextValue {
     username: string;
     password: string;
     language: LanguageCode;
-  }) => Promise<ActionResult<{ owner: OwnerUser; recoveryKey: string }>>;
+  }) => Promise<ActionResult<{ owner: OwnerUser; recoveryKey?: string; cloudCreated?: boolean }>>;
   upgradeLegacyOwner: (params: {
     ownerName: string;
     shopName: string;
     mobile: string;
     username: string;
     password: string;
-  }) => Promise<ActionResult<{ owner: OwnerUser; recoveryKey: string }>>;
+  }) => Promise<ActionResult<{ owner: OwnerUser; recoveryKey?: string; cloudCreated?: boolean }>>;
   loginWithCredentials: (params: {
     identifier: string;
     password: string;
@@ -101,6 +133,8 @@ interface NootBookContextValue {
     recoveryKey: string;
     newPassword: string;
   }) => Promise<ActionResult<{ newRecoveryKey: string }>>;
+  changePassword: (currentPassword: string, newPassword: string) => Promise<ActionResult>;
+  migrateLocalRecordsToCloud: () => Promise<ActionResult<{ count: number }>>;
   updateOwnerSettings: (
     patch: Partial<
       Pick<
@@ -224,7 +258,13 @@ function saveSessionOwner(ownerId: string | null) {
 }
 
 export function NootBookProvider({ children }: { children: React.ReactNode }) {
-  const [ready, setReady] = useState(false);
+  const [localLoaded, setLocalLoaded] = useState(false);
+  const [authReady, setAuthReady] = useState(false);
+  const [cloudUid, setCloudUid] = useState<string | null>(null);
+  const [cloudConnected, setCloudConnected] = useState(false);
+  const [authSetupNeeded, setAuthSetupNeeded] = useState(false);
+  const ready = localLoaded && authReady;
+
   const [dbState, setDbState] = useState<DatabaseState>(() => createEmptyState());
   const dbRef = useRef<DatabaseState>(dbState);
   dbRef.current = dbState;
@@ -238,6 +278,9 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
   });
   const activeOwnerIdRef = useRef<string | null>(activeOwnerId);
   activeOwnerIdRef.current = activeOwnerId;
+
+  const cloudUidRef = useRef<string | null>(cloudUid);
+  cloudUidRef.current = cloudUid;
 
   const [isLocked, setIsLocked] = useState(false);
   const [isOnline, setIsOnline] = useState<boolean>(
@@ -266,20 +309,34 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
 
   const hasAnyAccount = dbState.users.length > 0;
 
-  // Detect any legacy pre-password owner so existing data is safely upgraded in place
+  // Detect any legacy local-only pre-password owner so existing data is preserved safely
   const legacyOwner = useMemo(() => {
-    return dbState.users.find((u) => !u.passwordHash || !u.username) || null;
-  }, [dbState.users]);
+    if (cloudUid) return null;
+    return dbState.users.find((u) => !u.passwordHash && !u.username) || null;
+  }, [dbState.users, cloudUid]);
 
   const owner = useMemo(() => {
     if (!activeOwnerId) return null;
     const found = dbState.users.find((u) => u.id === activeOwnerId) || null;
-    // Never grant dashboard access to a legacy owner until they complete password setup
-    if (found && (!found.passwordHash || !found.username)) return null;
+    if (!found) return null;
+    // Cloud-authenticated user (Firebase Auth manages password securely)
+    if (cloudUid && found.id === cloudUid) return found;
+    // Pre-cloud local user still requires local passwordHash & username
+    if (!found.passwordHash || !found.username) return null;
     return found;
-  }, [dbState.users, activeOwnerId]);
+  }, [dbState.users, activeOwnerId, cloudUid]);
 
+  const isCloudUser = Boolean(owner && cloudUid && owner.id === cloudUid);
   const isLoggedOut = !owner;
+
+  // Count any pre-cloud local records that belong to a different local owner UUID on this device
+  const unmigratedLocalCount = useMemo(() => {
+    if (!cloudUid) return 0;
+    const cCount = dbState.customers.filter((c) => c.ownerId !== cloudUid).length;
+    const tCount = dbState.transactions.filter((t) => t.ownerId !== cloudUid).length;
+    const sCount = dbState.service_records.filter((r) => r.ownerId !== cloudUid).length;
+    return cCount + tCount + sCount;
+  }, [dbState.customers, dbState.transactions, dbState.service_records, cloudUid]);
 
   const language: LanguageCode = owner?.language || fallbackLang;
   const theme: ThemeMode = owner?.theme || fallbackTheme;
@@ -304,12 +361,32 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
     return dbRef.current.users.find((u) => u.id === id) || null;
   }, []);
 
-  // Load persisted IndexedDB / localStorage snapshot on boot
+  const getActiveCloudUid = useCallback((): string | null => {
+    const uid = cloudUidRef.current;
+    if (uid && auth.currentUser?.uid === uid && activeOwnerIdRef.current === uid) {
+      return uid;
+    }
+    return null;
+  }, []);
+
+  // Load persisted IndexedDB / localStorage snapshot on boot (never deletes local history)
   useEffect(() => {
     let active = true;
     loadAllData().then((loaded) => {
       if (!active) return;
-      setDbState(loaded);
+      setDbState((prev) => {
+        if (prev.users.length === 0 && loaded.users.length > 0) return loaded;
+        // Merge any already-received cloud snapshot on top of local IndexedDB records
+        return {
+          users: Array.from(new Map([...loaded.users, ...prev.users].map((u) => [u.id, u])).values()),
+          customers: Array.from(new Map([...loaded.customers, ...prev.customers].map((c) => [c.id, c])).values()),
+          transactions: Array.from(new Map([...loaded.transactions, ...prev.transactions].map((x) => [x.id, x])).values()),
+          service_records: Array.from(new Map([...loaded.service_records, ...prev.service_records].map((s) => [s.id, s])).values()),
+          reminders: Array.from(new Map([...loaded.reminders, ...prev.reminders].map((r) => [r.id, r])).values()),
+          message_logs: Array.from(new Map([...loaded.message_logs, ...prev.message_logs].map((m) => [m.id, m])).values()),
+          audit_logs: Array.from(new Map([...loaded.audit_logs, ...prev.audit_logs].map((a) => [a.id, a])).values()),
+        };
+      });
 
       let storedOwnerId: string | null = null;
       let loggedOutFlag = false;
@@ -320,7 +397,7 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
         // ignore
       }
 
-      if (storedOwnerId && !loggedOutFlag) {
+      if (storedOwnerId && !loggedOutFlag && !cloudUidRef.current) {
         const matched = loaded.users.find((u) => u.id === storedOwnerId);
         if (matched && matched.passwordHash && matched.username) {
           setActiveOwnerId(matched.id);
@@ -328,21 +405,144 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
           if (matched.pinEnabled && matched.pinHash) {
             setIsLocked(true);
           }
-        } else {
-          setActiveOwnerId(null);
-          activeOwnerIdRef.current = null;
         }
-      } else {
-        setActiveOwnerId(null);
-        activeOwnerIdRef.current = null;
       }
 
-      setReady(true);
+      setLocalLoaded(true);
     });
     return () => {
       active = false;
     };
   }, []);
+
+  // Listen to Firebase Auth state for cross-device sessions
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (user) => {
+      if (user) {
+        setCloudUid(user.uid);
+        cloudUidRef.current = user.uid;
+        setActiveOwnerId(user.uid);
+        activeOwnerIdRef.current = user.uid;
+        saveSessionOwner(user.uid);
+        setAuthSetupNeeded(false);
+      } else {
+        setCloudUid(null);
+        cloudUidRef.current = null;
+        setCloudConnected(false);
+        // Only clear activeOwnerId if it belonged to a previous cloud user (keep local-only session if active)
+        const current = dbRef.current.users.find((u) => u.id === activeOwnerIdRef.current);
+        if (!current || !current.passwordHash) {
+          setActiveOwnerId(null);
+          activeOwnerIdRef.current = null;
+        }
+      }
+      setAuthReady(true);
+    });
+    return () => unsub();
+  }, []);
+
+  // Subscribe strictly to the signed-in Firebase user's isolated subcollections
+  useEffect(() => {
+    if (!cloudUid) return;
+
+    const persistMirror = (next: DatabaseState) => {
+      void persistFullState(next);
+    };
+
+    const unsub = subscribeOwnerCloudData(cloudUid, {
+      onOwner: (cloudOwner) => {
+        if (!cloudOwner) return;
+        setCloudConnected(true);
+        setDbState((prev) => {
+          const next: DatabaseState = {
+            ...prev,
+            users: [...prev.users.filter((u) => u.id !== cloudUid), cloudOwner],
+          };
+          dbRef.current = next;
+          persistMirror(next);
+          return next;
+        });
+      },
+      onCustomers: (items) => {
+        setCloudConnected(true);
+        setDbState((prev) => {
+          const next: DatabaseState = {
+            ...prev,
+            customers: [...prev.customers.filter((c) => c.ownerId !== cloudUid), ...items],
+          };
+          dbRef.current = next;
+          persistMirror(next);
+          return next;
+        });
+      },
+      onTransactions: (items) => {
+        setCloudConnected(true);
+        setDbState((prev) => {
+          const next: DatabaseState = {
+            ...prev,
+            transactions: [...prev.transactions.filter((tx) => tx.ownerId !== cloudUid), ...items],
+          };
+          dbRef.current = next;
+          persistMirror(next);
+          return next;
+        });
+      },
+      onServiceRecords: (items) => {
+        setCloudConnected(true);
+        setDbState((prev) => {
+          const next: DatabaseState = {
+            ...prev,
+            service_records: [...prev.service_records.filter((s) => s.ownerId !== cloudUid), ...items],
+          };
+          dbRef.current = next;
+          persistMirror(next);
+          return next;
+        });
+      },
+      onReminders: (items) => {
+        setCloudConnected(true);
+        setDbState((prev) => {
+          const next: DatabaseState = {
+            ...prev,
+            reminders: [...prev.reminders.filter((r) => r.ownerId !== cloudUid), ...items],
+          };
+          dbRef.current = next;
+          persistMirror(next);
+          return next;
+        });
+      },
+      onMessageLogs: (items) => {
+        setCloudConnected(true);
+        setDbState((prev) => {
+          const next: DatabaseState = {
+            ...prev,
+            message_logs: [...prev.message_logs.filter((m) => m.ownerId !== cloudUid), ...items],
+          };
+          dbRef.current = next;
+          persistMirror(next);
+          return next;
+        });
+      },
+      onAuditLogs: (items) => {
+        setCloudConnected(true);
+        setDbState((prev) => {
+          const next: DatabaseState = {
+            ...prev,
+            audit_logs: [...prev.audit_logs.filter((a) => a.ownerId !== cloudUid), ...items],
+          };
+          dbRef.current = next;
+          persistMirror(next);
+          return next;
+        });
+      },
+      onError: (err, path) => {
+        console.error(`Cloud sync listener issue on ${path}:`, err);
+        setCloudConnected(false);
+      },
+    });
+
+    return () => unsub();
+  }, [cloudUid]);
 
   // Sync Tailwind v4 .dark class on <html>
   useEffect(() => {
@@ -441,77 +641,62 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
         return { ok: false, error: 'Password must be at least 6 characters long.' };
       }
 
-      const duplicateUser = dbRef.current.users.find(
-        (u) => normalizeUsername(u.username || '') === cleanUsername
-      );
-      if (duplicateUser) {
-        return { ok: false, error: 'This username is already taken on this device.' };
-      }
-      const duplicateMobile = dbRef.current.users.find(
-        (u) => normalizeMobile(u.phone || '') === cleanMobile
-      );
-      if (duplicateMobile) {
-        return { ok: false, error: 'An account with this mobile number already exists on this device.' };
-      }
-
-      const passwordSalt = generateSalt(16);
-      const passwordHash = await hashSecretPbkdf2(password, passwordSalt);
-      const recoveryKey = generateRecoveryKey();
-      const recoveryKeySalt = generateSalt(16);
-      const recoveryKeyHash = await hashSecretPbkdf2(normalizeRecoveryKey(recoveryKey), recoveryKeySalt);
-
-      const now = new Date().toISOString();
-      const newOwner: OwnerUser = {
-        id: generateUuid(),
-        displayName: cleanName,
+      const cloudRes = await registerCloudAccount({
+        ownerName: cleanName,
         shopName: cleanShop,
-        shopAddress: '',
-        businessSubtitle: cleanShop,
+        mobile: cleanMobile,
         username: cleanUsername,
-        phone: cleanMobile,
-        email: '',
-        passwordHash,
-        passwordSalt,
-        recoveryKeyHash,
-        recoveryKeySalt,
-        smsSenderId: '',
-        currencySymbol: '₹',
+        password,
         language: chosenLang,
         theme: fallbackTheme,
-        pinEnabled: false,
-        pinHash: '',
-        pinSalt: '',
-        biometricEnabled: false,
-        notificationsEnabled: false,
-        createdAt: now,
-        updatedAt: now,
-        version: 1,
-      };
+      });
 
+      if (!cloudRes.ok || !cloudRes.data) {
+        if (cloudRes.authSetupNeeded) {
+          setAuthSetupNeeded(true);
+        }
+        return {
+          ok: false,
+          error: cloudRes.error || 'Could not create cloud account.',
+          authSetupNeeded: cloudRes.authSetupNeeded,
+          consoleUrl: cloudRes.consoleUrl,
+        };
+      }
+
+      const newOwner = cloudRes.data.owner;
       const audit = buildAuditEntry({
         ownerId: newOwner.id,
         action: AuditAction.OWNER_CREATED,
         entityType: 'OWNER',
         entityId: newOwner.id,
-        summary: `Created account @${newOwner.username} for shop "${newOwner.shopName}"`,
+        summary: `Created cross-device cloud account @${newOwner.username} for shop "${newOwner.shopName}"`,
         after: { username: newOwner.username, shopName: newOwner.shopName },
       });
 
+      setAuthSetupNeeded(false);
+      setCloudUid(newOwner.id);
+      cloudUidRef.current = newOwner.id;
+      setActiveOwnerId(newOwner.id);
+      activeOwnerIdRef.current = newOwner.id;
+      saveSessionOwner(newOwner.id);
+      setIsLocked(false);
+
       await commitState((prev) => ({
         ...prev,
-        users: [...prev.users, newOwner],
+        users: [...prev.users.filter((u) => u.id !== newOwner.id), newOwner],
         audit_logs: [audit, ...prev.audit_logs],
       }));
+      void createCloudAuditLog(newOwner.id, audit).catch(() => {});
 
-      // Keep login active after user confirms saving recovery key inside AuthScreen
-      return { ok: true, data: { owner: newOwner, recoveryKey } };
+      showToast('Cloud account created! Sign in from any phone anytime.');
+      return { ok: true, data: { owner: newOwner, cloudCreated: true } };
     },
-    [commitState, fallbackTheme]
+    [commitState, fallbackTheme, showToast]
   );
 
   const upgradeLegacyOwner: NootBookContextValue['upgradeLegacyOwner'] = useCallback(
     async ({ ownerName, shopName, mobile, username, password }) => {
-      const target = dbRef.current.users.find((u) => !u.passwordHash || !u.username);
+      const target = dbRef.current.users.find((u) => !u.passwordHash && !u.username);
       if (!target) return { ok: false, error: 'No existing account needs upgrading.' };
 
       const cleanName = ownerName.trim();
@@ -525,54 +710,70 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
       if (cleanUsername.length < 3) return { ok: false, error: 'Username must be at least 3 characters.' };
       if (password.length < 6) return { ok: false, error: 'Password must be at least 6 characters.' };
 
-      const duplicate = dbRef.current.users.find(
-        (u) =>
-          u.id !== target.id &&
-          (normalizeUsername(u.username || '') === cleanUsername ||
-            normalizeMobile(u.phone || '') === cleanMobile)
-      );
-      if (duplicate) {
-        return { ok: false, error: 'Username or mobile number is already used by another account.' };
-      }
-
-      const passwordSalt = generateSalt(16);
-      const passwordHash = await hashSecretPbkdf2(password, passwordSalt);
-      const recoveryKey = generateRecoveryKey();
-      const recoveryKeySalt = generateSalt(16);
-      const recoveryKeyHash = await hashSecretPbkdf2(normalizeRecoveryKey(recoveryKey), recoveryKeySalt);
-
-      const upgraded: OwnerUser = {
-        ...target,
-        displayName: cleanName,
+      // Create cloud account and safely migrate legacy records under the new owner UID
+      const cloudRes = await registerCloudAccount({
+        ownerName: cleanName,
         shopName: cleanShop,
-        businessSubtitle: cleanShop,
-        phone: cleanMobile,
+        mobile: cleanMobile,
         username: cleanUsername,
-        passwordHash,
-        passwordSalt,
-        recoveryKeyHash,
-        recoveryKeySalt,
-        updatedAt: new Date().toISOString(),
-        version: target.version + 1,
-      };
-
-      const audit = buildAuditEntry({
-        ownerId: upgraded.id,
-        action: AuditAction.SETTINGS_UPDATED,
-        entityType: 'OWNER',
-        entityId: upgraded.id,
-        summary: `Secured existing owner account @${cleanUsername} with password and recovery key`,
+        password,
+        language: target.language || fallbackLang,
+        theme: target.theme || fallbackTheme,
       });
 
+      if (!cloudRes.ok || !cloudRes.data) {
+        if (cloudRes.authSetupNeeded) setAuthSetupNeeded(true);
+        return {
+          ok: false,
+          error: cloudRes.error || 'Could not upgrade account to cloud.',
+          authSetupNeeded: cloudRes.authSetupNeeded,
+          consoleUrl: cloudRes.consoleUrl,
+        };
+      }
+
+      const upgraded = cloudRes.data.owner;
+      const legacySlice = {
+        customers: dbRef.current.customers
+          .filter((c) => c.ownerId === target.id)
+          .map((c) => ({ ...c, ownerId: upgraded.id })),
+        transactions: dbRef.current.transactions
+          .filter((t) => t.ownerId === target.id)
+          .map((t) => ({ ...t, ownerId: upgraded.id })),
+        service_records: dbRef.current.service_records
+          .filter((r) => r.ownerId === target.id)
+          .map((r) => ({ ...r, ownerId: upgraded.id })),
+        reminders: dbRef.current.reminders
+          .filter((r) => r.ownerId === target.id)
+          .map((r) => ({ ...r, ownerId: upgraded.id })),
+        message_logs: dbRef.current.message_logs
+          .filter((m) => m.ownerId === target.id)
+          .map((m) => ({ ...m, ownerId: upgraded.id })),
+        audit_logs: dbRef.current.audit_logs
+          .filter((a) => a.ownerId === target.id)
+          .map((a) => ({ ...a, ownerId: upgraded.id })),
+      };
+
+      setCloudUid(upgraded.id);
+      cloudUidRef.current = upgraded.id;
+      setActiveOwnerId(upgraded.id);
+      activeOwnerIdRef.current = upgraded.id;
+      saveSessionOwner(upgraded.id);
+
       await commitState((prev) => ({
-        ...prev,
-        users: prev.users.map((u) => (u.id === target.id ? upgraded : u)),
-        audit_logs: [audit, ...prev.audit_logs],
+        users: [...prev.users.filter((u) => u.id !== target.id && u.id !== upgraded.id), upgraded],
+        customers: [...prev.customers.filter((c) => c.ownerId !== target.id), ...legacySlice.customers],
+        transactions: [...prev.transactions.filter((t) => t.ownerId !== target.id), ...legacySlice.transactions],
+        service_records: [...prev.service_records.filter((r) => r.ownerId !== target.id), ...legacySlice.service_records],
+        reminders: [...prev.reminders.filter((r) => r.ownerId !== target.id), ...legacySlice.reminders],
+        message_logs: [...prev.message_logs.filter((m) => m.ownerId !== target.id), ...legacySlice.message_logs],
+        audit_logs: [...prev.audit_logs.filter((a) => a.ownerId !== target.id), ...legacySlice.audit_logs],
       }));
 
-      return { ok: true, data: { owner: upgraded, recoveryKey } };
+      void batchUploadScopedRecords(upgraded.id, legacySlice).catch(() => {});
+      showToast('Existing records migrated securely to your cloud account.');
+      return { ok: true, data: { owner: upgraded, cloudCreated: true } };
     },
-    [commitState]
+    [commitState, fallbackLang, fallbackTheme, showToast]
   );
 
   const loginWithCredentials: NootBookContextValue['loginWithCredentials'] = useCallback(
@@ -581,9 +782,45 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
       if (!rawId || !password) {
         return { ok: false, error: 'Enter your username or mobile number and password.' };
       }
+
+      // 1) Primary cross-device authentication via Firebase Auth
+      const cloudRes = await signInCloudAccount({ identifier: rawId, password });
+      if (cloudRes.ok && cloudRes.data) {
+        setAuthSetupNeeded(false);
+        const uid = cloudRes.data.uid;
+        setCloudUid(uid);
+        cloudUidRef.current = uid;
+        setActiveOwnerId(uid);
+        activeOwnerIdRef.current = uid;
+        saveSessionOwner(uid);
+        setIsLocked(false);
+
+        const audit = buildAuditEntry({
+          ownerId: uid,
+          action: AuditAction.OWNER_LOGIN,
+          entityType: 'OWNER',
+          entityId: uid,
+          summary: `Owner signed in via cross-device cloud login`,
+        });
+        void createCloudAuditLog(uid, audit).catch(() => {});
+
+        const known = dbRef.current.users.find((u) => u.id === uid);
+        return { ok: true, data: known };
+      }
+
+      if (cloudRes.authSetupNeeded) {
+        setAuthSetupNeeded(true);
+        return {
+          ok: false,
+          error: cloudRes.error,
+          authSetupNeeded: true,
+          consoleUrl: cloudRes.consoleUrl,
+        };
+      }
+
+      // 2) Graceful fallback strictly for pre-existing local-only accounts on this device
       const normUser = normalizeUsername(rawId);
       const normPhone = normalizeMobile(rawId);
-
       const matched = dbRef.current.users.find((u) => {
         if (!u.passwordHash || !u.passwordSalt) return false;
         const userMatch = normUser.length > 0 && normalizeUsername(u.username || '') === normUser;
@@ -591,33 +828,30 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
         return userMatch || phoneMatch;
       });
 
-      if (!matched || !matched.passwordHash || !matched.passwordSalt) {
-        return { ok: false, error: 'Invalid username/mobile number or password.' };
+      if (matched && matched.passwordHash && matched.passwordSalt) {
+        const candidateHash = await hashSecretPbkdf2(password, matched.passwordSalt);
+        if (timingSafeEqualHex(candidateHash, matched.passwordHash)) {
+          saveSessionOwner(matched.id);
+          setActiveOwnerId(matched.id);
+          activeOwnerIdRef.current = matched.id;
+          setIsLocked(false);
+
+          const audit = buildAuditEntry({
+            ownerId: matched.id,
+            action: AuditAction.OWNER_LOGIN,
+            entityType: 'OWNER',
+            entityId: matched.id,
+            summary: `Owner @${matched.username} signed in (local device account)`,
+          });
+          await commitState((prev) => ({
+            ...prev,
+            audit_logs: [audit, ...prev.audit_logs],
+          }));
+          return { ok: true, data: matched };
+        }
       }
 
-      const candidateHash = await hashSecretPbkdf2(password, matched.passwordSalt);
-      if (!timingSafeEqualHex(candidateHash, matched.passwordHash)) {
-        return { ok: false, error: 'Invalid username/mobile number or password.' };
-      }
-
-      saveSessionOwner(matched.id);
-      setActiveOwnerId(matched.id);
-      activeOwnerIdRef.current = matched.id;
-      setIsLocked(false);
-
-      const audit = buildAuditEntry({
-        ownerId: matched.id,
-        action: AuditAction.OWNER_LOGIN,
-        entityType: 'OWNER',
-        entityId: matched.id,
-        summary: `Owner @${matched.username} signed in`,
-      });
-      await commitState((prev) => ({
-        ...prev,
-        audit_logs: [audit, ...prev.audit_logs],
-      }));
-
-      return { ok: true, data: matched };
+      return { ok: false, error: cloudRes.error || 'Invalid username/mobile number or password.' };
     },
     [commitState]
   );
@@ -632,10 +866,14 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
       if (newPassword.length < 6) return { ok: false, error: 'New password must be at least 6 characters.' };
 
       const matched = dbRef.current.users.find(
-        (u) => normalizeUsername(u.username || '') === cleanUser
+        (u) => normalizeUsername(u.username || '') === cleanUser && u.recoveryKeyHash && u.recoveryKeySalt
       );
       if (!matched || !matched.recoveryKeyHash || !matched.recoveryKeySalt) {
-        return { ok: false, error: 'Invalid username or recovery key.' };
+        return {
+          ok: false,
+          error:
+            'No local recovery key matched. For cross-device cloud accounts, change your password inside Settings while signed in.',
+        };
       }
 
       const keyHash = await hashSecretPbkdf2(cleanKey, matched.recoveryKeySalt);
@@ -681,6 +919,82 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
     [commitState]
   );
 
+  const changePassword: NootBookContextValue['changePassword'] = useCallback(
+    async (currentPassword: string, newPassword: string) => {
+      const uid = getActiveCloudUid();
+      if (!uid) {
+        return { ok: false, error: 'Password change requires an active cloud login session.' };
+      }
+      const res = await changeCloudPassword(currentPassword, newPassword);
+      if (res.ok) {
+        showToast('Password updated securely.');
+      }
+      return res;
+    },
+    [getActiveCloudUid, showToast]
+  );
+
+  const migrateLocalRecordsToCloud: NootBookContextValue['migrateLocalRecordsToCloud'] = useCallback(
+    async () => {
+      const uid = getActiveCloudUid();
+      if (!uid) return { ok: false, error: 'Sign in with your cloud account first.' };
+
+      const existingIds = {
+        customers: new Set(dbRef.current.customers.filter((c) => c.ownerId === uid).map((c) => c.id)),
+        transactions: new Set(dbRef.current.transactions.filter((t) => t.ownerId === uid).map((t) => t.id)),
+        service_records: new Set(dbRef.current.service_records.filter((r) => r.ownerId === uid).map((r) => r.id)),
+        reminders: new Set(dbRef.current.reminders.filter((r) => r.ownerId === uid).map((r) => r.id)),
+        message_logs: new Set(dbRef.current.message_logs.filter((m) => m.ownerId === uid).map((m) => m.id)),
+        audit_logs: new Set(dbRef.current.audit_logs.filter((a) => a.ownerId === uid).map((a) => a.id)),
+      };
+
+      const slice = {
+        customers: dbRef.current.customers
+          .filter((c) => c.ownerId !== uid)
+          .map((c) => ({ ...c, ownerId: uid })),
+        transactions: dbRef.current.transactions
+          .filter((t) => t.ownerId !== uid)
+          .map((t) => ({ ...t, ownerId: uid })),
+        service_records: dbRef.current.service_records
+          .filter((r) => r.ownerId !== uid)
+          .map((r) => ({ ...r, ownerId: uid })),
+        reminders: dbRef.current.reminders
+          .filter((r) => r.ownerId !== uid)
+          .map((r) => ({ ...r, ownerId: uid })),
+        message_logs: dbRef.current.message_logs
+          .filter((m) => m.ownerId !== uid)
+          .map((m) => ({ ...m, ownerId: uid })),
+        audit_logs: dbRef.current.audit_logs
+          .filter((a) => a.ownerId !== uid)
+          .map((a) => ({ ...a, ownerId: uid })),
+      };
+
+      const count = slice.customers.length + slice.transactions.length + slice.service_records.length;
+      if (count === 0) return { ok: true, data: { count: 0 } };
+
+      try {
+        await batchUploadScopedRecords(uid, slice, existingIds);
+        await commitState((prev) => ({
+          ...prev,
+          customers: [...prev.customers.filter((c) => c.ownerId === uid), ...slice.customers],
+          transactions: [...prev.transactions.filter((t) => t.ownerId === uid), ...slice.transactions],
+          service_records: [...prev.service_records.filter((r) => r.ownerId === uid), ...slice.service_records],
+          reminders: [...prev.reminders.filter((r) => r.ownerId === uid), ...slice.reminders],
+          message_logs: [...prev.message_logs.filter((m) => m.ownerId === uid), ...slice.message_logs],
+          audit_logs: [...prev.audit_logs.filter((a) => a.ownerId === uid), ...slice.audit_logs],
+        }));
+        showToast(`Synced ${count} existing device record(s) to your cloud account.`);
+        return { ok: true, data: { count } };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Unable to sync local records.',
+        };
+      }
+    },
+    [commitState, getActiveCloudUid, showToast]
+  );
+
   const updateOwnerSettings: NootBookContextValue['updateOwnerSettings'] = useCallback(
     async (patch) => {
       const current = getActiveOwner();
@@ -691,16 +1005,19 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
       }
       const nextShopName =
         patch.shopName !== undefined ? patch.shopName.trim() : current.shopName || current.businessSubtitle;
+      const nextPhone = patch.phone !== undefined ? normalizeMobile(patch.phone) : current.phone;
+      const nextVersion = current.version + 1;
       const updated: OwnerUser = {
         ...current,
         ...patch,
+        phone: nextPhone,
         shopName: nextShopName,
         businessSubtitle:
           patch.businessSubtitle !== undefined
             ? patch.businessSubtitle.trim()
             : nextShopName || current.businessSubtitle,
         updatedAt: new Date().toISOString(),
-        version: current.version + 1,
+        version: nextVersion,
       };
       const audit = buildAuditEntry({
         ownerId: current.id,
@@ -728,8 +1045,43 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
         users: prev.users.map((u) => (u.id === current.id ? updated : u)),
         audit_logs: [audit, ...prev.audit_logs],
       }));
+
+      const uid = getActiveCloudUid();
+      if (uid) {
+        // Keep security fields separate from profile fields to satisfy Firestore rules
+        const profilePatch: Record<string, unknown> = { version: nextVersion };
+        if (patch.displayName !== undefined) profilePatch.displayName = updated.displayName;
+        if (patch.shopName !== undefined) profilePatch.shopName = updated.shopName;
+        if (patch.businessSubtitle !== undefined || patch.shopName !== undefined) {
+          profilePatch.businessSubtitle = updated.businessSubtitle;
+        }
+        if (patch.shopAddress !== undefined) profilePatch.shopAddress = updated.shopAddress || '';
+        if (patch.phone !== undefined) profilePatch.phone = nextPhone;
+        if (patch.email !== undefined) profilePatch.email = updated.email || '';
+        if (patch.smsSenderId !== undefined) profilePatch.smsSenderId = updated.smsSenderId || '';
+        if (patch.currencySymbol !== undefined) profilePatch.currencySymbol = updated.currencySymbol;
+        if (patch.language !== undefined) profilePatch.language = updated.language;
+        if (patch.theme !== undefined) profilePatch.theme = updated.theme;
+        if (patch.notificationsEnabled !== undefined) {
+          profilePatch.notificationsEnabled = updated.notificationsEnabled;
+        }
+        try {
+          await updateCloudOwnerProfile(
+            uid,
+            profilePatch,
+            patch.phone !== undefined ? current.phone : undefined,
+            patch.phone !== undefined ? nextPhone : undefined
+          );
+          void createCloudAuditLog(uid, audit).catch(() => {});
+        } catch (err) {
+          showToast(
+            err instanceof Error ? err.message : 'Profile saved locally; cloud update pending.',
+            'error'
+          );
+        }
+      }
     },
-    [commitState, getActiveOwner]
+    [commitState, getActiveCloudUid, getActiveOwner, showToast]
   );
 
   const setLanguage = useCallback(
@@ -755,6 +1107,7 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
       const current = getActiveOwner();
       if (!current) return { ok: false, error: 'Sign in first.' };
       if (pin === null) {
+        const nextVersion = current.version + 1;
         const updated: OwnerUser = {
           ...current,
           pinEnabled: false,
@@ -762,7 +1115,7 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
           pinSalt: '',
           biometricEnabled: false,
           updatedAt: new Date().toISOString(),
-          version: current.version + 1,
+          version: nextVersion,
         };
         const audit = buildAuditEntry({
           ownerId: current.id,
@@ -776,6 +1129,17 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
           users: prev.users.map((u) => (u.id === current.id ? updated : u)),
           audit_logs: [audit, ...prev.audit_logs],
         }));
+        const uid = getActiveCloudUid();
+        if (uid) {
+          void updateCloudOwnerProfile(uid, {
+            pinEnabled: false,
+            pinHash: '',
+            pinSalt: '',
+            biometricEnabled: false,
+            version: nextVersion,
+          }).catch(() => {});
+          void createCloudAuditLog(uid, audit).catch(() => {});
+        }
         setIsLocked(false);
         showToast('App PIN lock removed.');
         return { ok: true };
@@ -785,13 +1149,14 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
       }
       const salt = generateSalt();
       const hashed = await hashPin(pin, salt);
+      const nextVersion = current.version + 1;
       const updated: OwnerUser = {
         ...current,
         pinEnabled: true,
         pinSalt: salt,
         pinHash: hashed,
         updatedAt: new Date().toISOString(),
-        version: current.version + 1,
+        version: nextVersion,
       };
       const audit = buildAuditEntry({
         ownerId: current.id,
@@ -805,10 +1170,20 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
         users: prev.users.map((u) => (u.id === current.id ? updated : u)),
         audit_logs: [audit, ...prev.audit_logs],
       }));
+      const uid = getActiveCloudUid();
+      if (uid) {
+        void updateCloudOwnerProfile(uid, {
+          pinEnabled: true,
+          pinSalt: salt,
+          pinHash: hashed,
+          version: nextVersion,
+        }).catch(() => {});
+        void createCloudAuditLog(uid, audit).catch(() => {});
+      }
       showToast('App PIN lock saved securely.');
       return { ok: true };
     },
-    [commitState, getActiveOwner, showToast]
+    [commitState, getActiveCloudUid, getActiveOwner, showToast]
   );
 
   const lockApp = useCallback(() => {
@@ -837,6 +1212,7 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
   const logout = useCallback(() => {
     // Only end the active session; NEVER clear IndexedDB, localStorage records, or backups.
     const current = getActiveOwner();
+    const uid = getActiveCloudUid();
     if (current) {
       const audit = buildAuditEntry({
         ownerId: current.id,
@@ -849,12 +1225,19 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         audit_logs: [audit, ...prev.audit_logs],
       }));
+      if (uid) {
+        void createCloudAuditLog(uid, audit).catch(() => {});
+      }
     }
+    void signOutCloud();
     saveSessionOwner(null);
+    setCloudUid(null);
+    cloudUidRef.current = null;
+    setCloudConnected(false);
     setActiveOwnerId(null);
     activeOwnerIdRef.current = null;
     setIsLocked(false);
-  }, [commitState, getActiveOwner]);
+  }, [commitState, getActiveCloudUid, getActiveOwner]);
 
   const addCustomer: NootBookContextValue['addCustomer'] = useCallback(
     async ({ name, phone, address, notes, openingBalance }) => {
@@ -898,10 +1281,14 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
         customers: [customer, ...prev.customers],
         audit_logs: [audit, ...prev.audit_logs],
       }));
+      const uid = getActiveCloudUid();
+      if (uid) {
+        void createCloudCustomer(uid, customer, audit).catch(() => {});
+      }
       showToast(`Customer "${customer.name}" added.`);
       return { ok: true, data: customer };
     },
-    [commitState, getActiveOwner, showToast]
+    [commitState, getActiveCloudUid, getActiveOwner, showToast]
   );
 
   const updateCustomer: NootBookContextValue['updateCustomer'] = useCallback(
@@ -942,10 +1329,26 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
         customers: prev.customers.map((c) => (c.id === customerId ? updated : c)),
         audit_logs: [audit, ...prev.audit_logs],
       }));
+      const uid = getActiveCloudUid();
+      if (uid) {
+        void updateCloudCustomer(
+          uid,
+          customerId,
+          {
+            name: updated.name,
+            phone: updated.phone,
+            address: updated.address,
+            notes: updated.notes,
+            openingBalance: updated.openingBalance,
+            version: updated.version,
+          },
+          audit
+        ).catch(() => {});
+      }
       showToast('Customer profile updated.');
       return { ok: true, data: updated };
     },
-    [commitState, getActiveOwner, showToast]
+    [commitState, getActiveCloudUid, getActiveOwner, showToast]
   );
 
   const archiveCustomer = useCallback(
@@ -975,10 +1378,23 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
         customers: prev.customers.map((c) => (c.id === customerId ? updated : c)),
         audit_logs: [audit, ...prev.audit_logs],
       }));
+      const uid = getActiveCloudUid();
+      if (uid) {
+        void updateCloudCustomer(
+          uid,
+          customerId,
+          {
+            isArchived: true,
+            archivedAt: now,
+            version: updated.version,
+          },
+          audit
+        ).catch(() => {});
+      }
       showToast(`"${existing.name}" archived.`, 'info');
       return { ok: true };
     },
-    [commitState, getActiveOwner, showToast]
+    [commitState, getActiveCloudUid, getActiveOwner, showToast]
   );
 
   const restoreCustomer = useCallback(
@@ -1007,10 +1423,23 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
         customers: prev.customers.map((c) => (c.id === customerId ? updated : c)),
         audit_logs: [audit, ...prev.audit_logs],
       }));
+      const uid = getActiveCloudUid();
+      if (uid) {
+        void updateCloudCustomer(
+          uid,
+          customerId,
+          {
+            isArchived: false,
+            archivedAt: null,
+            version: updated.version,
+          },
+          audit
+        ).catch(() => {});
+      }
       showToast(`"${existing.name}" restored.`);
       return { ok: true };
     },
-    [commitState, getActiveOwner, showToast]
+    [commitState, getActiveCloudUid, getActiveOwner, showToast]
   );
 
   const recordTransaction: NootBookContextValue['recordTransaction'] = useCallback(
@@ -1084,10 +1513,14 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
         transactions: [tx, ...prev.transactions],
         audit_logs: [audit, ...prev.audit_logs],
       }));
+      const uid = getActiveCloudUid();
+      if (uid) {
+        void createCloudTransaction(uid, tx, audit).catch(() => {});
+      }
       showToast(`Saved ${tx.receiptNumber}.`);
       return { ok: true, data: tx };
     },
-    [commitState, getActiveOwner, showToast]
+    [commitState, getActiveCloudUid, getActiveOwner, showToast]
   );
 
   const editTransaction: NootBookContextValue['editTransaction'] = useCallback(
@@ -1153,10 +1586,27 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
         transactions: prev.transactions.map((t) => (t.id === existing.id ? updated : t)),
         audit_logs: [audit, ...prev.audit_logs],
       }));
+      const uid = getActiveCloudUid();
+      if (uid) {
+        void updateCloudTransaction(
+          uid,
+          existing.id,
+          {
+            amount: updated.amount,
+            paymentMethod: updated.paymentMethod,
+            referenceNumber: updated.referenceNumber,
+            date: updated.date,
+            time: updated.time,
+            notes: updated.notes,
+            version: updated.version,
+          },
+          audit
+        ).catch(() => {});
+      }
       showToast(`Updated ${existing.receiptNumber}.`);
       return { ok: true, data: updated };
     },
-    [commitState, getActiveOwner, showToast]
+    [commitState, getActiveCloudUid, getActiveOwner, showToast]
   );
 
   const reverseTransaction = useCallback(
@@ -1231,10 +1681,26 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
         ],
         audit_logs: [audit, ...prev.audit_logs],
       }));
+      const uid = getActiveCloudUid();
+      if (uid) {
+        void reverseCloudTransaction(
+          uid,
+          original.id,
+          {
+            isReversed: true,
+            reversedById: reversalId,
+            reversalReason: cleanReason,
+            version: updatedOriginal.version,
+          },
+          reversalTx,
+          undefined,
+          audit
+        ).catch(() => {});
+      }
       showToast(`Reversed ${original.receiptNumber}.`, 'info');
       return { ok: true };
     },
-    [commitState, getActiveOwner, showToast]
+    [commitState, getActiveCloudUid, getActiveOwner, showToast]
   );
 
   const correctTransaction: NootBookContextValue['correctTransaction'] = useCallback(
@@ -1338,10 +1804,26 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
         ],
         audit_logs: [audit, ...prev.audit_logs],
       }));
+      const uid = getActiveCloudUid();
+      if (uid) {
+        void reverseCloudTransaction(
+          uid,
+          original.id,
+          {
+            isReversed: true,
+            reversedById: reversalId,
+            reversalReason: updatedOriginal.reversalReason,
+            version: updatedOriginal.version,
+          },
+          reversalTx,
+          replacementTx,
+          audit
+        ).catch(() => {});
+      }
       showToast(`Corrected via new receipt ${replacementTx.receiptNumber}.`);
       return { ok: true, data: replacementTx };
     },
-    [commitState, getActiveOwner, showToast]
+    [commitState, getActiveCloudUid, getActiveOwner, showToast]
   );
 
   const addServiceRecord: NootBookContextValue['addServiceRecord'] = useCallback(
@@ -1382,10 +1864,14 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
         service_records: [record, ...prev.service_records],
         audit_logs: [audit, ...prev.audit_logs],
       }));
+      const uid = getActiveCloudUid();
+      if (uid) {
+        void createCloudServiceRecord(uid, record, audit).catch(() => {});
+      }
       showToast('Service record saved.');
       return { ok: true, data: record };
     },
-    [commitState, getActiveOwner, showToast]
+    [commitState, getActiveCloudUid, getActiveOwner, showToast]
   );
 
   const updateServiceRecord: NootBookContextValue['updateServiceRecord'] = useCallback(
@@ -1417,10 +1903,25 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
         service_records: prev.service_records.map((r) => (r.id === recordId ? updated : r)),
         audit_logs: [audit, ...prev.audit_logs],
       }));
+      const uid = getActiveCloudUid();
+      if (uid) {
+        void updateCloudServiceRecord(
+          uid,
+          recordId,
+          {
+            status: updated.status,
+            priority: updated.priority,
+            resolutionNotes: updated.resolutionNotes,
+            resolvedAt: updated.resolvedAt,
+            version: updated.version,
+          },
+          audit
+        ).catch(() => {});
+      }
       showToast('Service record updated.');
       return { ok: true };
     },
-    [commitState, getActiveOwner, showToast]
+    [commitState, getActiveCloudUid, getActiveOwner, showToast]
   );
 
   const addReminder: NootBookContextValue['addReminder'] = useCallback(
@@ -1460,10 +1961,14 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
         reminders: [reminder, ...prev.reminders],
         audit_logs: [audit, ...prev.audit_logs],
       }));
+      const uid = getActiveCloudUid();
+      if (uid) {
+        void createCloudReminder(uid, reminder, audit).catch(() => {});
+      }
       showToast('Reminder scheduled.');
       return { ok: true, data: reminder };
     },
-    [commitState, getActiveOwner, showToast]
+    [commitState, getActiveCloudUid, getActiveOwner, showToast]
   );
 
   const updateReminderStatus: NootBookContextValue['updateReminderStatus'] = useCallback(
@@ -1491,10 +1996,26 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
         reminders: prev.reminders.map((r) => (r.id === reminderId ? updated : r)),
         audit_logs: [audit, ...prev.audit_logs],
       }));
+      const uid = getActiveCloudUid();
+      if (uid) {
+        void updateCloudReminder(
+          uid,
+          reminderId,
+          {
+            status: updated.status,
+            title: updated.title,
+            notes: updated.notes,
+            dueDate: updated.dueDate,
+            dueTime: updated.dueTime,
+            version: updated.version,
+          },
+          audit
+        ).catch(() => {});
+      }
       showToast(`Reminder marked ${status.toLowerCase()}.`, 'info');
       return { ok: true };
     },
-    [commitState, getActiveOwner, showToast]
+    [commitState, getActiveCloudUid, getActiveOwner, showToast]
   );
 
   const logMessageIntent: NootBookContextValue['logMessageIntent'] = useCallback(
@@ -1526,8 +2047,12 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
         message_logs: [entry, ...prev.message_logs],
         audit_logs: [audit, ...prev.audit_logs],
       }));
+      const uid = getActiveCloudUid();
+      if (uid) {
+        void createCloudMessageLog(uid, entry, audit).catch(() => {});
+      }
     },
-    [commitState, getActiveOwner, language]
+    [commitState, getActiveCloudUid, getActiveOwner, language]
   );
 
   const exportBackupJson = useCallback(() => {
@@ -1636,10 +2161,23 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
         ],
       }));
 
+      // Also push restored records to the signed-in owner's isolated cloud subcollections
+      const uid = getActiveCloudUid();
+      if (uid) {
+        void batchUploadScopedRecords(uid, {
+          customers: mergedOwnerSlice.customers.map((c) => ({ ...c, ownerId: uid })),
+          transactions: mergedOwnerSlice.transactions.map((t) => ({ ...t, ownerId: uid })),
+          service_records: mergedOwnerSlice.service_records.map((r) => ({ ...r, ownerId: uid })),
+          reminders: mergedOwnerSlice.reminders.map((r) => ({ ...r, ownerId: uid })),
+          message_logs: mergedOwnerSlice.message_logs.map((m) => ({ ...m, ownerId: uid })),
+          audit_logs: [audit, ...mergedOwnerSlice.audit_logs.map((a) => ({ ...a, ownerId: uid }))],
+        }).catch(() => {});
+      }
+
       showToast(`Backup restored safely (${mode}).`);
       return { ok: true };
     },
-    [commitState, getActiveOwner, showToast]
+    [commitState, getActiveCloudUid, getActiveOwner, showToast]
   );
 
   const value: NootBookContextValue = {
@@ -1650,6 +2188,11 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
     isLocked,
     isLoggedOut,
     isOnline,
+    isCloudUser,
+    cloudConnected,
+    authSetupNeeded,
+    firebaseConsoleAuthUrl: FIREBASE_CONSOLE_AUTH_URL,
+    unmigratedLocalCount,
     language,
     theme,
     t,
@@ -1667,6 +2210,8 @@ export function NootBookProvider({ children }: { children: React.ReactNode }) {
     upgradeLegacyOwner,
     loginWithCredentials,
     resetPasswordWithRecoveryKey,
+    changePassword,
+    migrateLocalRecordsToCloud,
     updateOwnerSettings,
     setPinLock,
     lockApp,

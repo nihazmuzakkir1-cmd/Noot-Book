@@ -1,0 +1,448 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------------------------------------------------------
+    // Global Hardened Helper Primitives
+    // ---------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidHashId(id) {
+      return id is string && id.size() == 64 && id.matches('^[a-f0-9]+$');
+    }
+
+    function isValidOptString(data, field, maxLen) {
+      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidAuthKey(val) {
+      return val is string && val.size() >= 10 && val.size() <= 120 && val.matches('^u_[a-zA-Z0-9_\\-]+@auth\\.nootbook\\.app$');
+    }
+
+    // ---------------------------------------------------------
+    // Validation Blueprints (called on BOTH create and update)
+    // ---------------------------------------------------------
+    function isValidLoginIndex(data) {
+      return data.keys().hasAll(['uid', 'authKey', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'authKey', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.uid == request.auth.uid &&
+        isValidAuthKey(data.authKey) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidOwnerProfile(data, uid) {
+      return data.keys().hasAll([
+          'id', 'displayName', 'businessSubtitle', 'username', 'phone',
+          'currencySymbol', 'language', 'theme', 'pinEnabled', 'pinHash',
+          'pinSalt', 'biometricEnabled', 'notificationsEnabled', 'version',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'displayName', 'businessSubtitle', 'shopName', 'shopAddress',
+          'username', 'phone', 'email', 'smsSenderId', 'currencySymbol',
+          'language', 'theme', 'pinEnabled', 'pinHash', 'pinSalt',
+          'biometricEnabled', 'notificationsEnabled', 'version', 'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == uid &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        data.businessSubtitle is string && data.businessSubtitle.size() <= 160 &&
+        isValidOptString(data, 'shopName', 120) &&
+        isValidOptString(data, 'shopAddress', 400) &&
+        data.username is string && data.username.size() >= 3 && data.username.size() <= 64 && data.username.matches('^[a-z0-9._\\-]+$') &&
+        data.phone is string && data.phone.size() <= 20 &&
+        isValidOptString(data, 'email', 160) &&
+        isValidOptString(data, 'smsSenderId', 16) &&
+        data.currencySymbol is string && data.currencySymbol.size() >= 1 && data.currencySymbol.size() <= 8 &&
+        data.language in ['en', 'as', 'hi'] &&
+        data.theme in ['light', 'dark'] &&
+        data.pinEnabled is bool &&
+        data.pinHash is string && data.pinHash.size() <= 128 &&
+        data.pinSalt is string && data.pinSalt.size() <= 128 &&
+        data.biometricEnabled is bool &&
+        data.notificationsEnabled is bool &&
+        data.version is number && data.version >= 1 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCustomer(data, uid, customerId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'name', 'phone', 'address', 'notes',
+          'openingBalance', 'isArchived', 'version', 'syncState',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'name', 'phone', 'address', 'notes',
+          'openingBalance', 'isArchived', 'archivedAt', 'version',
+          'syncState', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == customerId &&
+        isValidId(data.ownerId) &&
+        data.ownerId == uid &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.phone is string && data.phone.size() >= 7 && data.phone.size() <= 25 &&
+        data.address is string && data.address.size() <= 400 &&
+        data.notes is string && data.notes.size() <= 1000 &&
+        data.openingBalance is number &&
+        data.isArchived is bool &&
+        isValidOptString(data, 'archivedAt', 64) &&
+        data.version is number && data.version >= 1 &&
+        data.syncState in ['LOCAL_SAVED', 'PENDING_SYNC', 'SYNCED'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTransaction(data, uid, txId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'customerId', 'type', 'amount', 'paymentMethod',
+          'referenceNumber', 'receiptNumber', 'date', 'time', 'notes',
+          'idempotencyKey', 'isReversed', 'reversalReason', 'version',
+          'syncState', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'customerId', 'type', 'amount', 'paymentMethod',
+          'referenceNumber', 'receiptNumber', 'date', 'time', 'notes',
+          'idempotencyKey', 'isReversed', 'reversedById', 'reversalOfId',
+          'reversalReason', 'version', 'syncState', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == txId &&
+        isValidId(data.ownerId) &&
+        data.ownerId == uid &&
+        isValidId(data.customerId) &&
+        data.type in ['CASH_ENTRY', 'CREDIT_ENTRY', 'PAYMENT', 'CHARGE', 'ADVANCE_PAYMENT', 'ADJUSTMENT_ADD', 'ADJUSTMENT_SUB', 'REVERSAL'] &&
+        data.amount is number && data.amount > 0 &&
+        data.paymentMethod in ['CASH', 'UPI', 'BANK', 'NONE'] &&
+        data.referenceNumber is string && data.referenceNumber.size() <= 120 &&
+        data.receiptNumber is string && data.receiptNumber.size() >= 4 && data.receiptNumber.size() <= 64 &&
+        data.date is string && data.date.size() == 10 &&
+        data.time is string && data.time.size() >= 4 && data.time.size() <= 8 &&
+        data.notes is string && data.notes.size() <= 1000 &&
+        data.idempotencyKey is string && data.idempotencyKey.size() >= 1 && data.idempotencyKey.size() <= 128 &&
+        data.isReversed is bool &&
+        isValidOptString(data, 'reversedById', 128) &&
+        isValidOptString(data, 'reversalOfId', 128) &&
+        data.reversalReason is string && data.reversalReason.size() <= 500 &&
+        data.version is number && data.version >= 1 &&
+        data.syncState in ['LOCAL_SAVED', 'PENDING_SYNC', 'SYNCED'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidServiceRecord(data, uid, recordId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'customerId', 'type', 'title', 'description',
+          'priority', 'status', 'resolutionNotes', 'version', 'syncState',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'customerId', 'type', 'title', 'description',
+          'priority', 'status', 'resolutionNotes', 'resolvedAt', 'version',
+          'syncState', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == recordId &&
+        isValidId(data.ownerId) &&
+        data.ownerId == uid &&
+        isValidId(data.customerId) &&
+        data.type in ['COMPLAINT', 'SERVICE_NOTE', 'FOLLOW_UP'] &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.description is string && data.description.size() <= 1500 &&
+        data.priority in ['LOW', 'NORMAL', 'HIGH'] &&
+        data.status in ['OPEN', 'IN_PROGRESS', 'RESOLVED'] &&
+        data.resolutionNotes is string && data.resolutionNotes.size() <= 1000 &&
+        isValidOptString(data, 'resolvedAt', 64) &&
+        data.version is number && data.version >= 1 &&
+        data.syncState in ['LOCAL_SAVED', 'PENDING_SYNC', 'SYNCED'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidReminder(data, uid, reminderId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'customerId', 'title', 'notes', 'dueDate',
+          'dueTime', 'status', 'version', 'syncState', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'customerId', 'title', 'notes', 'dueDate',
+          'dueTime', 'status', 'version', 'syncState', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == reminderId &&
+        isValidId(data.ownerId) &&
+        data.ownerId == uid &&
+        isValidId(data.customerId) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.notes is string && data.notes.size() <= 1000 &&
+        data.dueDate is string && data.dueDate.size() == 10 &&
+        data.dueTime is string && data.dueTime.size() >= 4 && data.dueTime.size() <= 8 &&
+        data.status in ['PENDING', 'COMPLETED', 'DISMISSED'] &&
+        data.version is number && data.version >= 1 &&
+        data.syncState in ['LOCAL_SAVED', 'PENDING_SYNC', 'SYNCED'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMessageLog(data, uid, logId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'customerId', 'channel', 'recipientPhone',
+          'messageType', 'messageBody', 'language', 'sentAt', 'version',
+          'syncState', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'customerId', 'channel', 'recipientPhone',
+          'messageType', 'messageBody', 'language', 'sentAt', 'version',
+          'syncState', 'createdAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == logId &&
+        isValidId(data.ownerId) &&
+        data.ownerId == uid &&
+        isValidId(data.customerId) &&
+        data.channel in ['WHATSAPP', 'SMS', 'SHARE'] &&
+        data.recipientPhone is string && data.recipientPhone.size() <= 25 &&
+        data.messageType in ['STATEMENT', 'DUE_REMINDER', 'PAYMENT_RECEIPT', 'CUSTOM'] &&
+        data.messageBody is string && data.messageBody.size() <= 3000 &&
+        data.language in ['en', 'as', 'hi'] &&
+        data.sentAt is string && data.sentAt.size() <= 64 &&
+        data.version is number && data.version >= 1 &&
+        data.syncState in ['LOCAL_SAVED', 'PENDING_SYNC', 'SYNCED'] &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAuditLog(data, uid, logId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'action', 'entityType', 'entityId',
+          'summary', 'reason', 'timestamp', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'action', 'entityType', 'entityId',
+          'summary', 'reason', 'beforeSnapshot', 'afterSnapshot',
+          'timestamp', 'createdAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == logId &&
+        isValidId(data.ownerId) &&
+        data.ownerId == uid &&
+        data.action is string && data.action.size() >= 1 && data.action.size() <= 64 &&
+        data.entityType in ['OWNER', 'CUSTOMER', 'TRANSACTION', 'SERVICE_RECORD', 'REMINDER', 'MESSAGE', 'BACKUP', 'SETTINGS'] &&
+        data.entityId is string && data.entityId.size() <= 128 &&
+        data.summary is string && data.summary.size() <= 500 &&
+        data.reason is string && data.reason.size() <= 500 &&
+        isValidOptString(data, 'beforeSnapshot', 4000) &&
+        isValidOptString(data, 'afterSnapshot', 4000) &&
+        data.timestamp is string && data.timestamp.size() <= 64 &&
+        data.createdAt is timestamp;
+    }
+
+    // ---------------------------------------------------------
+    // Exact-Hash Login Index (NO list allowed; NO PII stored)
+    // Maps SHA-256(username or mobile) -> opaque auth email key
+    // ---------------------------------------------------------
+    match /login_index/{hashId} {
+      allow get: if isValidHashId(hashId);
+      allow list: if false;
+      allow create: if isSignedIn() &&
+        isValidHashId(hashId) &&
+        isValidLoginIndex(incoming()) &&
+        incoming().createdAt == request.time;
+      allow update: if isSignedIn() &&
+        isValidHashId(hashId) &&
+        isValidLoginIndex(incoming()) &&
+        existing().uid == request.auth.uid &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['authKey']);
+      allow delete: if isSignedIn() &&
+        isValidHashId(hashId) &&
+        existing().uid == request.auth.uid;
+    }
+
+    // ---------------------------------------------------------
+    // Strictly Isolated Per-Owner Account & Subcollections
+    // ---------------------------------------------------------
+    match /users/{uid} {
+      allow get: if isValidId(uid) && isOwner(uid);
+      allow list: if false;
+      allow create: if isValidId(uid) &&
+        isOwner(uid) &&
+        isValidOwnerProfile(incoming(), uid) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(uid) &&
+        isOwner(uid) &&
+        isValidOwnerProfile(incoming(), uid) &&
+        incoming().id == existing().id &&
+        incoming().username == existing().username &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName', 'businessSubtitle', 'shopName', 'shopAddress',
+            'phone', 'email', 'smsSenderId', 'currencySymbol', 'language',
+            'theme', 'notificationsEnabled', 'version', 'updatedAt'
+          ]) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'pinEnabled', 'pinHash', 'pinSalt', 'biometricEnabled',
+            'version', 'updatedAt'
+          ])
+        );
+      allow delete: if false;
+
+      match /customers/{customerId} {
+        allow get: if isValidId(uid) && isValidId(customerId) && isOwner(uid);
+        allow list: if isOwner(uid) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(uid) && isValidId(customerId) &&
+          isOwner(uid) &&
+          isValidCustomer(incoming(), uid, customerId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidId(uid) && isValidId(customerId) &&
+          isOwner(uid) &&
+          isValidCustomer(incoming(), uid, customerId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'phone', 'address', 'notes', 'openingBalance',
+              'version', 'syncState', 'updatedAt'
+            ]) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'isArchived', 'archivedAt', 'version', 'syncState', 'updatedAt'
+            ])
+          );
+        allow delete: if false;
+      }
+
+      match /transactions/{txId} {
+        allow get: if isValidId(uid) && isValidId(txId) && isOwner(uid);
+        allow list: if isOwner(uid) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(uid) && isValidId(txId) &&
+          isOwner(uid) &&
+          isValidTransaction(incoming(), uid, txId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidId(uid) && isValidId(txId) &&
+          isOwner(uid) &&
+          isValidTransaction(incoming(), uid, txId) &&
+          existing().isReversed == false &&
+          existing().type != 'REVERSAL' &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().customerId == existing().customerId &&
+          incoming().type == existing().type &&
+          incoming().receiptNumber == existing().receiptNumber &&
+          incoming().idempotencyKey == existing().idempotencyKey &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'amount', 'paymentMethod', 'referenceNumber', 'date', 'time',
+              'notes', 'version', 'syncState', 'updatedAt'
+            ]) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'isReversed', 'reversedById', 'reversalReason', 'version',
+              'syncState', 'updatedAt'
+            ])
+          );
+        allow delete: if false;
+      }
+
+      match /service_records/{recordId} {
+        allow get: if isValidId(uid) && isValidId(recordId) && isOwner(uid);
+        allow list: if isOwner(uid) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(uid) && isValidId(recordId) &&
+          isOwner(uid) &&
+          isValidServiceRecord(incoming(), uid, recordId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidId(uid) && isValidId(recordId) &&
+          isOwner(uid) &&
+          isValidServiceRecord(incoming(), uid, recordId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().customerId == existing().customerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'priority', 'resolutionNotes', 'resolvedAt',
+            'version', 'syncState', 'updatedAt'
+          ]);
+        allow delete: if false;
+      }
+
+      match /reminders/{reminderId} {
+        allow get: if isValidId(uid) && isValidId(reminderId) && isOwner(uid);
+        allow list: if isOwner(uid) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(uid) && isValidId(reminderId) &&
+          isOwner(uid) &&
+          isValidReminder(incoming(), uid, reminderId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidId(uid) && isValidId(reminderId) &&
+          isOwner(uid) &&
+          isValidReminder(incoming(), uid, reminderId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().customerId == existing().customerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'title', 'notes', 'dueDate', 'dueTime',
+            'version', 'syncState', 'updatedAt'
+          ]);
+        allow delete: if false;
+      }
+
+      match /message_logs/{logId} {
+        allow get: if isValidId(uid) && isValidId(logId) && isOwner(uid);
+        allow list: if isOwner(uid) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(uid) && isValidId(logId) &&
+          isOwner(uid) &&
+          isValidMessageLog(incoming(), uid, logId) &&
+          incoming().createdAt == request.time;
+        allow update, delete: if false;
+      }
+
+      match /audit_logs/{logId} {
+        allow get: if isValidId(uid) && isValidId(logId) && isOwner(uid);
+        allow list: if isOwner(uid) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(uid) && isValidId(logId) &&
+          isOwner(uid) &&
+          isValidAuditLog(incoming(), uid, logId) &&
+          incoming().createdAt == request.time;
+        allow update, delete: if false;
+      }
+    }
+  }
+}
